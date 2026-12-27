@@ -1,0 +1,210 @@
+name: FINA 30233 seat checker
+
+on:
+  schedule:
+    - cron: "3-58/5 * * * *"   # every 5 minutes, offset from the busy top of the hour
+  workflow_dispatch:           # the "Run workflow" button sends a test alert
+
+permissions: {}
+
+concurrency:
+  group: seat-checker
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/cache/restore@v5
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: state-
+
+      - name: Check seats
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TEST: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          cat > watch.py <<'PYTHON'
+          import html.parser, http.cookiejar, json, os, re, sys, time
+          import urllib.parse, urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          # ---- What to watch ----
+          TERM, SUBJECT, COURSE = "4273", "FINA", "30233"   # 4273 = Spring 2027
+          WATCH = {"34875": "TR 8:00-9:20 am", "34877": "TR 12:30-1:50 pm", "34878": "TR 2:00-3:20 pm"}
+          IGNORE = {"32629", "31978", "32630", "34876", "34879"}  # MWF, or clashes with your schedule
+          STOP_AFTER = "2027-02-01"                         # stops checking after this date
+          REMINDERS, REMIND_MINUTES = 6, 10                 # repeat alerts while a seat stays open
+
+          URL = os.environ.get("CLASS_URL", "https://classes.tcu.edu/")
+          NTFY = os.environ.get("NTFY_URL", "https://ntfy.sh/")
+          TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+          TEST = os.environ.get("TEST") == "true"
+          STATE = "state.json"
+          now = datetime.now(timezone.utc)
+
+
+          class Page(html.parser.HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.hidden, self.rows, self.cells, self.cell = {}, [], [], None
+
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "input" and (a.get("type") or "").lower() == "hidden" and a.get("name"):
+                      self.hidden[a["name"]] = a.get("value") or ""
+                  elif tag == "tr":
+                      self.cells, self.cell = [], None
+                  elif tag == "td":
+                      self.cell = ""
+                  elif tag == "br" and self.cell is not None:
+                      self.cell += "\n"
+
+              def handle_data(self, data):
+                  if self.cell is not None:
+                      self.cell += data
+
+              def handle_endtag(self, tag):
+                  if tag == "td" and self.cell is not None:
+                      self.cells.append(self.cell.strip())
+                      self.cell = None
+                  elif tag == "tr":
+                      if len(self.cells) >= 14 and re.fullmatch(r"\d{4,6}", self.cells[0]):
+                          self.rows.append(self.cells)
+                      self.cells = []
+
+
+          def pair(text):
+              n = [int(x) for x in re.findall(r"\d+", text)]
+              return (n + [0, 0])[:2]
+
+
+          def fetch():
+              jar = http.cookiejar.CookieJar()
+              web = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+              web.addheaders = [("User-Agent", "Mozilla/5.0 (personal class seat checker)")]
+
+              def load(data=None):
+                  page = Page()
+                  with web.open(URL, data, timeout=30) as r:
+                      page.feed(r.read().decode("utf-8", "replace"))
+                  return page
+
+              form = load().hidden
+              form.update(ddlTerm=TERM, ddlSession="ANY", ddlLocation="ANY", ddlSubject=SUBJECT,
+                          txtCrsNumber=COURSE, txtSection="", ddlAttribute="ANY", ddlLevel="ANY",
+                          ddlDay="ANY", ddlStartTime="ANY", ddlEndtime="2000", btnSearch="Search")
+              found = {}
+              for c in load(urllib.parse.urlencode(form).encode()).rows:
+                  if c[1] != f"{SUBJECT} {COURSE}":
+                      continue
+                  (enr, cap), (wait, wcap) = pair(c[11]), pair(c[13])
+                  found[c[0]] = dict(sec=c[3].split("\n")[0], time=c[9].replace("\n", " "),
+                                     status=c[10], enr=enr, cap=cap, wait=wait, wcap=wcap)
+              if not found:
+                  raise RuntimeError("search returned no sections, so the page may have changed")
+              return found
+
+
+          def fetch_with_retry():
+              for attempt in range(3):
+                  try:
+                      return fetch()
+                  except Exception as e:
+                      print("Attempt failed:", repr(e))
+                      if attempt == 2:
+                          raise
+                      time.sleep(float(os.environ.get("RETRY_WAIT", 10)))
+
+
+          def push(title, body, priority):
+              msg = dict(topic=TOPIC, title=title, message=body, priority=priority, click="https://my.tcu.edu")
+              req = urllib.request.Request(NTFY, json.dumps(msg).encode(), {"Content-Type": "application/json"})
+              for attempt in range(3):
+                  try:
+                      urllib.request.urlopen(req, timeout=20).close()
+                      return
+                  except Exception as e:
+                      print("Push failed:", repr(e))
+                      time.sleep(float(os.environ.get("RETRY_WAIT", 10)))
+              raise SystemExit("ALERT NOT DELIVERED: " + title + " / " + body)  # failed run = GitHub emails you
+
+
+          def main():
+              if not TOPIC:
+                  raise SystemExit("Add a repository secret named NTFY_TOPIC first.")
+              if now.strftime("%Y-%m-%d") > STOP_AFTER and not TEST:
+                  print("Past the stop date. You can disable this workflow.")
+                  return
+              try:
+                  state = json.load(open(STATE))
+              except (OSError, ValueError):
+                  state = {}
+              try:
+                  run(state)
+              finally:
+                  json.dump(state, open(STATE, "w"))
+
+
+          def run(state):
+              try:
+                  found = fetch_with_retry()
+              except Exception as e:
+                  state["fails"] = state.get("fails", 0) + 1
+                  if TEST or state["fails"] == 3:
+                      push("Seat checker can't read TCU", f"Check classes.tcu.edu yourself for now. {e!r}"[:300], 4)
+                  if TEST:
+                      raise SystemExit("Could not read the class search page.")
+                  return
+              state["fails"] = 0
+
+              for nbr, s in sorted(found.items()):
+                  print(nbr, s)
+              summary = "\n".join(
+                  f"{t}: {found[n]['enr']}/{found[n]['cap']} {found[n]['status']}" if n in found
+                  else f"{t}: no longer listed" for n, t in WATCH.items())
+              if TEST:
+                  push("Test worked: seat checker is live", summary, 5)
+
+              alerts = state.setdefault("alerts", {})
+              for nbr, s in found.items():
+                  if nbr in IGNORE:
+                      continue
+                  if s["status"].lower() == "open":
+                      kind, title = "seat", f"SEAT OPEN: {SUBJECT} {COURSE} {s['time']}"
+                  elif s["wait"] < s["wcap"]:
+                      kind, title = "wait", f"Waitlist spot: {SUBJECT} {COURSE} {s['time']}"
+                  elif nbr not in WATCH:
+                      kind, title = "new", f"New section added: {SUBJECT} {COURSE} {s['time']}"
+                  else:
+                      alerts.pop(nbr, None)
+                      continue
+                  old = alerts.get(nbr) or {}
+                  if old.get("kind") == kind:
+                      due = now - datetime.fromisoformat(old["at"]) >= timedelta(minutes=REMIND_MINUTES)
+                      if kind == "new" or old["n"] > REMINDERS or not due:
+                          continue
+                  else:
+                      old = {"n": 0}
+                  push(title, f"Class Nbr {nbr}, section {s['sec']} ({s['enr']}/{s['cap']}, {s['status']}). "
+                              "Use SWAP in MyTCU so you keep your 8 am seat if it fails.", 5)
+                  alerts[nbr] = dict(kind=kind, at=now.isoformat(), n=old["n"] + 1)
+
+              # One quiet message a day, so silence never means "it broke". 15:00 UTC = 9 am in Fort Worth.
+              day = now.strftime("%Y-%m-%d")
+              if now.hour >= 15 and state.get("daily") != day:
+                  push("Still watching FINA 30233", summary, 2)
+                  state["daily"] = day
+
+
+          main()
+          PYTHON
+          python3 watch.py
+
+      - uses: actions/cache/save@v5
+        if: always() && hashFiles('state.json') != ''
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
