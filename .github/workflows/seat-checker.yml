@@ -43,6 +43,7 @@ jobs:
           TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
           TEST = os.environ.get("TEST") == "true"
           STATE = "state.json"
+          ALERT = 3  # 3 = normal notification, follows your ringer and silent mode
           now = datetime.now(timezone.utc)
 
 
@@ -154,7 +155,7 @@ jobs:
               except Exception as e:
                   state["fails"] = state.get("fails", 0) + 1
                   if TEST or state["fails"] == 3:
-                      push("Seat checker can't read TCU", f"Check classes.tcu.edu yourself for now. {e!r}"[:300], 4)
+                      push("Seat checker can't read TCU", f"Check classes.tcu.edu yourself for now. {e!r}"[:300], ALERT)
                   if TEST:
                       raise SystemExit("Could not read the class search page.")
                   return
@@ -166,7 +167,7 @@ jobs:
                   f"{t}: {found[n]['enr']}/{found[n]['cap']} {found[n]['status']}" if n in found
                   else f"{t}: no longer listed" for n, t in WATCH.items())
               if TEST:
-                  push("Test worked: seat checker is live", summary, 5)
+                  push("Test worked: seat checker is live", summary, ALERT)
 
               alerts = state.setdefault("alerts", {})
               for nbr, s in found.items():
@@ -189,7 +190,7 @@ jobs:
                   else:
                       old = {"n": 0}
                   push(title, f"Class Nbr {nbr}, section {s['sec']} ({s['enr']}/{s['cap']}, {s['status']}). "
-                              "Use SWAP in MyTCU so you keep your 8 am seat if it fails.", 5)
+                              "Use SWAP in MyTCU so you keep your 8 am seat if it fails.", ALERT)
                   alerts[nbr] = dict(kind=kind, at=now.isoformat(), n=old["n"] + 1)
 
               # One quiet message a day, so silence never means "it broke". 15:00 UTC = 9 am in Fort Worth.
